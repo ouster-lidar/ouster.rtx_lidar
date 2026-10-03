@@ -35,6 +35,8 @@ class OgnOusterLidarDatabase(og.Database):
             inputs.udpPortLidar
             inputs.udpPortImu
             inputs.enabled
+            inputs.writePose
+            inputs.osfPath
         Outputs:
             outputs.execOut
             outputs.frameId
@@ -59,6 +61,8 @@ class OgnOusterLidarDatabase(og.Database):
         ('inputs:udpPortLidar', 'int', 0, 'UDP Port (Lidar)', 'UDP port for lidar data packets', {ogn.MetadataKeys.DEFAULT: '7502'}, True, 7502, False, ''),
         ('inputs:udpPortImu', 'int', 0, 'UDP Port (IMU)', 'UDP port for IMU data packets', {ogn.MetadataKeys.DEFAULT: '7503'}, True, 7503, False, ''),
         ('inputs:enabled', 'bool', 0, 'Enabled', 'Enable or disable UDP streaming', {ogn.MetadataKeys.DEFAULT: 'true'}, True, True, False, ''),
+        ('inputs:writePose', 'bool', 0, 'Write Pose', 'Fill each LidarScan column\'s pose (world_from_sensor, metres) from the simulation\'s own record of the sensor pose when that column was fired. Ouster UDP packets cannot carry poses; they reach clients through the OSF recording (OSF Recording Path).', {ogn.MetadataKeys.DEFAULT: 'false'}, True, False, False, ''),
+        ('inputs:osfPath', 'string', 0, 'OSF Recording Path', 'If set, every published LidarScan (with poses when Write Pose is on) is recorded to this .osf file, one file per Play..Stop session: the first session writes this path (overwriting it), later ones <name>-2.osf, <name>-3.osf, ... A file is finalized, and only then readable, when the timeline stops, the path changes, streaming stops, the node is released or the app quits.', {ogn.MetadataKeys.DEFAULT: '""'}, True, "", False, ''),
         ('outputs:execOut', 'execution', 0, None, 'Execution output', {}, True, None, False, ''),
         ('outputs:frameId', 'int64', 0, 'Frame ID', 'Current frame ID being streamed', {ogn.MetadataKeys.DEFAULT: '0'}, True, 0, False, ''),
         ('outputs:httpBoundAddr', 'string', 0, 'HTTP Bound Address', 'Actual address:port the HTTP server bound to, or empty/error text if bind failed', {ogn.MetadataKeys.DEFAULT: '""'}, True, "", False, ''),
@@ -78,7 +82,7 @@ class OgnOusterLidarDatabase(og.Database):
     class ValuesForInputs(og.DynamicAttributeAccess):
         LOCAL_PROPERTY_NAMES = {
             "execIn", "sensorPath", "sensorVariant", "httpAddr", "httpPort",
-            "udpDest", "udpPortLidar", "udpPortImu", "enabled",
+            "udpDest", "udpPortLidar", "udpPortImu", "enabled", "writePose", "osfPath",
             "_setting_locked", "_batchedReadAttributes", "_batchedReadValues"
         }
 
@@ -95,6 +99,8 @@ class OgnOusterLidarDatabase(og.Database):
                 self._attributes.udpPortLidar,
                 self._attributes.udpPortImu,
                 self._attributes.enabled,
+                self._attributes.writePose,
+                self._attributes.osfPath,
             ]
             self._batchedReadValues = [
                 0,
@@ -106,6 +112,8 @@ class OgnOusterLidarDatabase(og.Database):
                 7502,
                 7503,
                 True,
+                False,
+                "",
             ]
 
         @property
@@ -179,6 +187,22 @@ class OgnOusterLidarDatabase(og.Database):
         @enabled.setter
         def enabled(self, value):
             self._batchedReadValues[8] = value
+
+        @property
+        def writePose(self):
+            return self._batchedReadValues[9]
+
+        @writePose.setter
+        def writePose(self, value):
+            self._batchedReadValues[9] = value
+
+        @property
+        def osfPath(self):
+            return self._batchedReadValues[10]
+
+        @osfPath.setter
+        def osfPath(self, value):
+            self._batchedReadValues[10] = value
 
         def __getattr__(self, item: str):
             if item in self.LOCAL_PROPERTY_NAMES:

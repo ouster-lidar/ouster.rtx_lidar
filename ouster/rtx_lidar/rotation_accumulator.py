@@ -63,11 +63,77 @@ def create_rotation_accumulator(prim, width, height, max_returns):
     return accumulator_class(width, height, max_returns)
 
 
+# --- Sensor poses -----------------------------------------------------------------------------------
+# Every GMO frame reports the sensor's world pose at the start and end of the render frame
+# (frameStart/frameEnd: timestampNs, posM in metres, orientation as a unit quaternion (x, y, z, w)),
+# on the same clock as the element fire times gmo.timestampNs + timeOffSetNs. Measured headless on
+# 5.1 and 6.0 by driving the OS0 along a known path: both poses equal, to 0.06 um and 0.0000 deg, the
+# world pose of the OmniLidar `sensor` prim set for a specific update -- they are the simulation's own
+# record of where the rays were cast from. Without Motion BVH start == end (the sensor steps once per
+# render frame); with Motion BVH start is the previous update's pose and end the current one. Either
+# way, interpolating the firing frame's start->end pose at the column's fire time reproduces it.
+# The Ouster sensor frame is the OmniLidar prim frame here (identity lidar_to_sensor_transform), so the
+# 4x4 matrices are world_from_sensor, translation in metres, as LidarScan.pose expects.
+
+class FramePose:
+    """The sensor's world pose at the start (t0) and end (t1) of one render frame."""
+
+    __slots__ = ("t0", "p0", "q0", "t1", "p1", "q1")
+
+    def __init__(self, gmo):
+        start, end = gmo.frameStart, gmo.frameEnd
+        self.t0, self.p0, self.q0 = int(start.timestampNs), np.array(start.posM, float), _unit(start.orientation)
+        self.t1, self.p1, self.q1 = int(end.timestampNs), np.array(end.posM, float), _unit(end.orientation)
+
+    def at(self, times):
+        return interpolate_pose(times, self.t0, self.p0, self.q0, self.t1, self.p1, self.q1)
+
+
+def _unit(quaternion):
+    q = np.array(quaternion, float)
+    return q / np.linalg.norm(q)
+
+
+def _slerp(q0, q1, fraction):
+    """Spherical interpolation between unit quaternions (x, y, z, w) for an array of fractions."""
+    dot = float(np.dot(q0, q1))
+    if dot < 0:  # take the short way round
+        q1, dot = -q1, -dot
+    fraction = np.asarray(fraction, float)[:, None]
+    if dot > 0.9995:  # nearly identical: lerp is exact enough and avoids dividing by sin(~0)
+        q = q0 + fraction * (q1 - q0)
+    else:
+        theta = np.arccos(dot)
+        q = (np.sin((1 - fraction) * theta) * q0 + np.sin(fraction * theta) * q1) / np.sin(theta)
+    return q / np.linalg.norm(q, axis=1, keepdims=True)
+
+
+def interpolate_pose(times, t0, p0, q0, t1, p1, q1):
+    """Positions (N, 3) and quaternions (N, 4) at `times`, linear/slerp between two timed poses."""
+    times = np.asarray(times, float)
+    fraction = np.zeros_like(times) if t1 == t0 else np.clip((times - t0) / (t1 - t0), 0.0, 1.0)
+    return p0 + fraction[:, None] * (p1 - p0), _slerp(q0, q1, fraction)
+
+
+def pose_matrices(positions, quaternions):
+    """(N, 4, 4) world_from_sensor matrices from positions (N, 3) and quaternions (N, 4) (x, y, z, w)."""
+    x, y, z, w = np.asarray(quaternions, float).T
+    poses = np.zeros((len(x), 4, 4))
+    poses[:, 0] = np.c_[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), positions[:, 0]]
+    poses[:, 1] = np.c_[2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), positions[:, 1]]
+    poses[:, 2] = np.c_[2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y), positions[:, 2]]
+    poses[:, 3, 3] = 1.0
+    return poses
+
+
 class RotationAccumulator:
     """Turns a stream of GMO frames into complete rotations.
 
     After add() returns True, `range_m` and `intensity` hold the newest rotation as (H, W) float32
-    images (0 = no return) and `coverage` the fraction of its columns that data reached.
+    images (0 = no return), `coverage` the fraction of its columns that data reached, `poses` the
+    (W, 4, 4) world_from_sensor pose of each column at its fire time, and `pose_exact_fraction` the
+    fraction of columns whose pose comes from the render frame that fired them (the rest are
+    interpolated between neighbouring frame poses).
     """
 
     def __init__(self, width, height, max_returns):
@@ -77,6 +143,8 @@ class RotationAccumulator:
         self.range_m = None
         self.intensity = None
         self.coverage = 1.0
+        self.poses = None
+        self.pose_exact_fraction = 1.0
         self._last_key = None
 
     @staticmethod
@@ -102,10 +170,17 @@ class RotationAccumulator:
     def _add_frame(self, gmo):
         raise NotImplementedError
 
-    def _publish(self, range_m, intensity, coverage):
+    def _publish(self, range_m, intensity, coverage, poses, pose_exact_fraction):
         self.range_m = range_m
         self.intensity = intensity
         self.coverage = float(coverage)
+        self.poses = poses
+        self.pose_exact_fraction = float(pose_exact_fraction)
+
+    @staticmethod
+    def _fire_times(gmo):
+        """Fire time of every element on the frame-pose clock (ns)."""
+        return int(gmo.timestampNs) + np.asarray(gmo.timeOffSetNs).astype(np.int64)
 
     @staticmethod
     def _mask_invalid(distance, intensity, flags):
@@ -129,11 +204,38 @@ class SensorRotationAccumulator(RotationAccumulator):
     last render frame) while its data belongs at tick k. Placed by position every valid return lands
     within 0.041 deg of the model azimuth; placed by the reported tickId those 171 returns were
     60 deg off. The layout check below tolerates exactly that mislabel and nothing else.
+
+    Poses: frameStart/frameEnd of an accumulated buffer describe only its LAST render frame (span
+    16.7 ms, ticks 853..1023 at 1024x10 on 60 Hz) -- with or without Motion BVH. Columns fired in that
+    frame get exact poses; earlier columns are interpolated between the previous rotation's end pose
+    and the last frame's start pose, the only other sensor poses the simulation reports.
     """
+
+    def __init__(self, width, height, max_returns):
+        super().__init__(width, height, max_returns)
+        self._previous_end = None  # (t, p, q): end pose of the previous rotation's last frame
 
     @staticmethod
     def configure_prim(prim):
         prim.GetAttribute(_ACCUMULATE_OUTPUTS).Set(True)
+
+    def reset(self):
+        super().reset()
+        self._previous_end = None
+
+    def _column_poses(self, times, frame):
+        in_last_frame = times >= frame.t0
+        positions, quaternions = np.empty((self.width, 3)), np.empty((self.width, 4))
+        positions[in_last_frame], quaternions[in_last_frame] = frame.at(times[in_last_frame])
+        earlier = ~in_last_frame
+        rotation_period = times.max() - times.min()
+        previous = self._previous_end
+        if previous is not None and times.min() - rotation_period / 2 <= previous[0] <= frame.t0:
+            positions[earlier], quaternions[earlier] = interpolate_pose(
+                times[earlier], previous[0], previous[1], previous[2], frame.t0, frame.p0, frame.q0)
+        else:  # first rotation after play/reset, or the previous rotation was not seen
+            positions[earlier], quaternions[earlier] = frame.p0, frame.q0
+        return pose_matrices(positions, quaternions), np.mean(in_last_frame)
 
     def _add_frame(self, gmo):
         shape = (self.width, self.height, self.max_returns)
@@ -152,7 +254,13 @@ class SensorRotationAccumulator(RotationAccumulator):
         intensity = np.asarray(gmo.scalar).reshape(shape)[:, :, 0]
         flags = np.asarray(gmo.flags).reshape(shape)[:, :, 0]
         range_m, intensity = self._mask_invalid(distance, intensity, flags)
-        self._publish(range_m.T.copy(), intensity.T.copy(), 1.0)
+        # Fire time per column: its earliest emitter (the known mislabelled element carries a later
+        # tick's time, so the minimum is unaffected by it).
+        times = self._fire_times(gmo).reshape(shape).min(axis=(1, 2))
+        frame = FramePose(gmo)
+        poses, exact = self._column_poses(times, frame)
+        self._previous_end = (frame.t1, frame.p1, frame.q1)
+        self._publish(range_m.T.copy(), intensity.T.copy(), 1.0, poses, exact)
         return True
 
 
@@ -170,6 +278,10 @@ class BatchRotationAccumulator(RotationAccumulator):
     (tick, emitter) run, not by echoId: 6.0 BASIC reports echoId 0 for both return slots, so an
     echoId == 0 filter kept the always-invalid second slot, which then overwrote the first.
     Position rank equals echoId on 100% of a 5.1 capture.
+
+    Poses: each batch reports its own render frame's start/end pose, so every received column's pose
+    comes from the frame that fired it; columns of a lost batch are interpolated between the
+    surrounding frames' poses.
     """
 
     # The annotator only exposes its latest frame, so when two sensor frames land between two node
@@ -185,6 +297,9 @@ class BatchRotationAccumulator(RotationAccumulator):
         self._range = np.zeros((self.height, self.width), dtype=np.float32)
         self._intensity = np.zeros((self.height, self.width), dtype=np.float32)
         self._columns = np.zeros(self.width, dtype=bool)
+        self._column_time = np.full(self.width, np.iinfo(np.int64).max, dtype=np.int64)
+        self._column_frame = np.full(self.width, -1, dtype=np.int64)  # index into self._frames
+        self._frames = []  # FramePose of every render frame that contributed to this rotation
         self._last_tick = None
         self._published = False
 
@@ -203,11 +318,43 @@ class BatchRotationAccumulator(RotationAccumulator):
         self._range.fill(0)
         self._intensity.fill(0)
         self._columns.fill(False)
+        self._column_time.fill(np.iinfo(np.int64).max)
+        self._column_frame.fill(-1)
+        self._frames = []
         self._published = False
 
     def _publish_rotation(self):
-        self._publish(self._range.copy(), self._intensity.copy(), np.mean(self._columns))
+        poses, exact = self._column_poses()
+        self._publish(self._range.copy(), self._intensity.copy(), np.mean(self._columns), poses, exact)
         self._published = True
+
+    def _column_poses(self):
+        """Pose of each column at its fire time, from the render frame that fired it."""
+        positions, quaternions = np.empty((self.width, 3)), np.empty((self.width, 4))
+        for index, frame in enumerate(self._frames):
+            columns = self._column_frame == index
+            if np.any(columns):
+                positions[columns], quaternions[columns] = frame.at(self._column_time[columns])
+        received = self._column_frame >= 0
+        missing = ~received
+        if np.any(missing):
+            # Columns of a lost batch: nominal fire times from a linear fit over the received
+            # columns, poses interpolated between the surrounding frames' poses.
+            columns = np.flatnonzero(received)
+            slope, offset = np.polyfit(columns, self._column_time[columns].astype(float), 1)
+            positions[missing], quaternions[missing] = self._interpolate_frames(offset + slope * np.flatnonzero(missing))
+        return pose_matrices(positions, quaternions), np.mean(received)
+
+    def _interpolate_frames(self, times):
+        keys = sorted([(f.t0, f.p0, f.q0) for f in self._frames] + [(f.t1, f.p1, f.q1) for f in self._frames],
+                      key=lambda key: key[0])
+        upper = np.clip(np.searchsorted([key[0] for key in keys], times), 1, len(keys) - 1)
+        positions, quaternions = np.empty((len(times), 3)), np.empty((len(times), 4))
+        for j in np.unique(upper):
+            chosen = upper == j
+            (t0, p0, q0), (t1, p1, q1) = keys[j - 1], keys[j]
+            positions[chosen], quaternions[chosen] = interpolate_pose(times[chosen], t0, p0, q0, t1, p1, q1)
+        return positions, quaternions
 
     def _add_frame(self, gmo):
         emitters = np.asarray(gmo.emitterId)
@@ -215,7 +362,8 @@ class BatchRotationAccumulator(RotationAccumulator):
         distance = np.asarray(gmo.z)
         intensity = np.asarray(gmo.scalar)
         flags = np.asarray(gmo.flags)
-        if any(values.size != gmo.numElements for values in (emitters, ticks, distance, intensity, flags)):
+        times = self._fire_times(gmo)
+        if any(values.size != gmo.numElements for values in (emitters, ticks, distance, intensity, flags, times)):
             raise ValueError("GMO requires BASIC auxiliary data with one firing ID per element")
         if np.any(emitters >= self.height):
             raise ValueError("GMO firing IDs do not match the advertised sensor dimensions")
@@ -224,8 +372,9 @@ class BatchRotationAccumulator(RotationAccumulator):
         run_start = np.r_[True, run_key[1:] != run_key[:-1]]
         position = np.arange(run_key.size)
         first = position == np.maximum.accumulate(np.where(run_start, position, 0))
-        emitters, ticks = emitters[first], ticks[first]
+        emitters, ticks, times = emitters[first], ticks[first], times[first]
         distance, intensity = self._mask_invalid(distance[first], intensity[first], flags[first])
+        frame = FramePose(gmo)
 
         published = False
         for indices in np.split(np.arange(ticks.size), np.flatnonzero(ticks[1:] < ticks[:-1]) + 1):
@@ -239,6 +388,10 @@ class BatchRotationAccumulator(RotationAccumulator):
                     self._publish_rotation()
                     published = True
                 self._clear_rotation()
+            if not self._frames or self._frames[-1] is not frame:
+                self._frames.append(frame)  # a frame straddling the wrap belongs to both rotations
+            np.minimum.at(self._column_time, segment_ticks, times[indices])
+            self._column_frame[segment_ticks] = len(self._frames) - 1
             self._range[emitters[indices], segment_ticks] = distance[indices]
             self._intensity[emitters[indices], segment_ticks] = intensity[indices]
             self._columns[segment_ticks] = True

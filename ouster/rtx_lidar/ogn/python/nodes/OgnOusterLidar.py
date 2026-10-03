@@ -5,6 +5,7 @@ import omni.replicator.core as rep
 
 import socket
 import queue
+import re
 import threading
 import time
 
@@ -14,6 +15,7 @@ from ouster.sdk._bindings.client import PacketType
 from ouster.sdk.util.parsing import scan_to_packets
 
 from ouster.rtx_lidar.extension import HttpServer
+from ouster.rtx_lidar.osf_recording import OsfRecording
 from ouster.rtx_lidar.rotation_accumulator import (GMO_MAGIC, create_rotation_accumulator, parse_gmo,
                                                     schema_defines)
 
@@ -40,6 +42,8 @@ class OgnOusterLidarInternalState:
         self.packet_sender_thread = None
         self.partial_rotations = 0
         self.warned_partial_rotation = False
+        self.recording = OsfRecording()
+        self.extrinsic_pending = True  # take sensor_info.extrinsic from the next published rotation
         self.max_returns = 1
         # Track last config to detect changes
         self._last_sensor_path = None
@@ -154,6 +158,53 @@ class OgnOusterLidar:
             raise ValueError(f"OmniLidar {prim.GetPath()} lacks omni:sensor:Core attributes: {', '.join(missing)}")
         return profile
 
+    _OUSTER_REV7_MODELS = (
+        (0, 90.0, "840-104681-C"),
+        (1, 45.0, "840-104682-C"),
+        (2, 22.5, "840-104683-C"),
+    )
+
+    @staticmethod
+    def _product_identity(elevation_deg, num_channels, sensor_variant=None):
+        """Return (prod_line, prod_pn) of the REV7 Ouster whose vertical FOV the OmniLidar fires.
+
+        The model comes from the prim's beam elevation table, not from its name: the elevation span
+        is 89.0 deg for every Isaac OS0 config, 42.4 (128ch) / 44.2 (32ch) for OS1 and 21.9 for
+        OS2, on 5.1 and 6.0, REV6 and REV7 alike, so the nearest nominal FOV is unambiguous.
+        prod_line follows real metadata ("OS-1-128"); SensorInfo.get_product_info() parses it to
+        form factor "OS1", beam config "U". 128-beam sensors are uniform and carry no beam-config
+        suffix; fewer beams get "-U" when the elevations are evenly spaced (the only sub-128 asset
+        Isaac ships, OS1 REV6 32ch, is uniform). Gradient and above/below-horizon layouts are not
+        told apart, so no suffix is guessed for them.
+        """
+        elevation = np.sort(np.asarray(elevation_deg, dtype=np.float64))
+        span = float(elevation[-1] - elevation[0])
+        model, _, prod_pn = min(OgnOusterLidar._OUSTER_REV7_MODELS, key=lambda m: abs(m[1] - span))
+        prod_line = f"OS-{model}-{num_channels}"
+        if num_channels < 128 and np.ptp(np.diff(elevation)) < 0.05:
+            prod_line += "-U"
+        # The asset's variant names the model too ("OS1_REV7_128ch10hz1024res"); a mismatch means
+        # the prim was edited or re-parented, and the fired geometry is what clients need to match.
+        named = re.search(r"OS([0-2])", sensor_variant or "")
+        if named and int(named.group(1)) != model:
+            print(f"[ouster.rtx_lidar] Variant '{sensor_variant}' names OS{named.group(1)} but the "
+                  f"beam elevations span {span:.1f} deg (OS{model}); reporting {prod_line}")
+        return prod_line, prod_pn
+
+    @staticmethod
+    def _prim_world_pose(prim):
+        """world_from_sensor (4x4, metres) of `prim` from its composed USD transform.
+
+        USD matrices are row-vector (translation in the last row) and in stage units; the result is
+        column-vector and in metres, like the GMO frame poses, which equal this prim's world pose
+        (see rotation_accumulator). Scale/shear is removed so the matrix is a rigid transform.
+        """
+        from pxr import Usd, UsdGeom
+        matrix = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        pose = np.array(matrix.RemoveScaleShear(), dtype=np.float64).T
+        pose[:3, 3] *= UsdGeom.GetStageMetersPerUnit(prim.GetStage())
+        return pose
+
     @staticmethod
     def _compose_sensor_info(lidar_sensor_variant, udp_port_lidar, udp_port_imu, udp_dest, sensor_path=None):
         """Build the Ouster SensorInfo from the live OmniLidar prim at {sensor_path}/sensor (Isaac Sim 5.1 / 6.0)."""
@@ -201,8 +252,8 @@ class OgnOusterLidar:
         sensor_info.fw_rev = "v3.0.0-beta.2-23-gdbfc6371c"
         sensor_info.image_rev = "ousteros-image-prod-bootes-v3.0.0-beta.2+20221223222646"
         sensor_info.init_id = 7777777
-        sensor_info.prod_line = f"OS-0-{num_channels}"
-        sensor_info.prod_pn = "XXX-XXXXXXX-XX"
+        sensor_info.prod_line, sensor_info.prod_pn = OgnOusterLidar._product_identity(
+            elevation_deg, num_channels, lidar_sensor_variant)
         sensor_info.status = "RUNNING"
         sensor_info.user_data = ""
         sensor_info.imu_to_sensor_transform = np.array(
@@ -211,6 +262,14 @@ class OgnOusterLidar:
              [0.0, 0.0, 1.0, 7.533],
              [0.0, 0.0, 0.0, 1.0]], dtype=np.float64)
         sensor_info.lidar_to_sensor_transform = np.eye(4, dtype=np.float64)
+        # sensor_to_body: the sensor's world pose (world_from_sensor, metres -- XYZLut(use_extrinsics)
+        # adds its translation in metres), so clients place points in the simulation world frame.
+        # SensorInfo() defaults EVERY transform to all zeros (SDK 0.16.1); the HTTP API strips this
+        # field (it sits under "ouster-sdk"), but OSF stores it, and a zero matrix made
+        # `ouster-cli ... viz` fail with "Singular matrix" at inv(body_to_world @ sensor_to_body).
+        # This USD value is provisional: compute() replaces it with the simulation's own pose of
+        # the first rotation after (re)init and of each recording's first scan.
+        sensor_info.extrinsic = OgnOusterLidar._prim_world_pose(prim)
         sensor_info.lidar_origin_to_beam_origin_mm = 0.0
         sensor_info.format.column_window = [0, columns_per_frame - 1]
         sensor_info.format.columns_per_frame = columns_per_frame
@@ -379,6 +438,7 @@ class OgnOusterLidar:
             state.http_server.stop()
             state.http_server = None
 
+        state.recording.finalize()
         state.scan = None
         state.frame_id = 0
         state.pkt_count = 0
@@ -442,6 +502,7 @@ class OgnOusterLidar:
                 db.outputs.execOut = og.ExecutionAttributeState.DISABLED
                 return False
 
+            state.extrinsic_pending = True
             OgnOusterLidar._setup_pipeline(state, sensor_path)
 
             if enabled:
@@ -511,6 +572,21 @@ class OgnOusterLidar:
         timestamps = 1e9 * (state.frame_id / fps + np.arange(width) / (width * fps))
         state.scan.timestamp[:] = timestamps
         state.scan.status[:] = 0x1
+        # extrinsic = the sensor's world pose at column 0 of the first rotation after (re)init and of
+        # the first scan of every OSF session -- the GMO frame pose, i.e. where the simulation cast
+        # the rays from. It is fixed for the rest of the session so all its scans share one frame.
+        if state.extrinsic_pending or state.recording.will_open(db.inputs.osfPath):
+            state.sensor_info.extrinsic = accumulator.poses[0].copy()
+            state.extrinsic_pending = False
+        # Column poses never reach UDP clients (Ouster packets have no pose field); they matter for
+        # the OSF recording and for in-process consumers of state.scan. Ouster clients place a point
+        # at pose @ extrinsic @ xyz_sensor, and accumulator.poses are world_from_sensor, so the scan
+        # pose is the motion since the extrinsic was taken (identity at that column): the body frame
+        # is rigidly attached to the sensor and coincides with the world frame at that instant.
+        # Without writePose the pose is identity and points sit at the extrinsic, i.e. they are right
+        # in world coordinates for a static sensor.
+        state.scan.pose[:] = (accumulator.poses @ np.linalg.inv(state.sensor_info.extrinsic)
+                              if db.inputs.writePose else np.eye(4))
         packet_count = len(state.scan.packet_timestamp)
         state.scan.packet_timestamp[:] = timestamps[np.arange(packet_count) * 16]
 
@@ -523,6 +599,7 @@ class OgnOusterLidar:
                         bytes(packet.buf),
                         packet.host_timestamp,
                     ))
+        state.recording.record(db.inputs.osfPath, state.sensor_info, state.scan, db.log_error)
 
         db.outputs.frameId = state.frame_id
         db.outputs.execOut = og.ExecutionAttributeState.ENABLED

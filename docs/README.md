@@ -39,6 +39,36 @@ to the Ouster sensor that we added earlier in first step. Your configuration sho
 
 Now you may click on IsaacSim play.
 
+## Recording with sensor poses (optional)
+
+Every Ouster `LidarScan` has a `pose` field: one 4x4 matrix per column giving the sensor pose in
+world coordinates (world_from_sensor, metres). The **Ouster RTX Lidar** node can fill it from the
+simulation's own record of where the sensor was when each column was fired, and record the scans to
+an OSF file:
+
+- **Write Pose**: fill the per-column poses. Off (default) leaves them as identity.
+- **OSF Recording Path**: when set (e.g. `/data/run1.osf`), every published scan is saved to that
+  `.osf` file, the standard Ouster recording format, which keeps the poses. Each Play..Stop session
+  is one file: the first writes `run1.osf` (overwriting it), later sessions `run1-2.osf`,
+  `run1-3.osf`, ... A file is finalized, and only then readable, when you press **Stop** (or change
+  the path, disable the node, close the stage or quit Isaac Sim).
+
+Ouster UDP packets have no pose field, so live clients (Ouster Detect, `ouster-cli`, Ouster Studio)
+never receive poses; use the OSF recording to get them. To read the poses back in Python:
+
+```python
+from ouster.sdk import open_source
+for scans in open_source("/data/run1.osf"):
+    scan = scans[0]
+    poses = scan.pose   # (columns, 4, 4)
+```
+
+On Isaac Sim 5.1 every column's pose is the pose of the render frame that fired it. On Isaac Sim 6.0
+the simulation reports poses only for the last render frame of each rotation, so the poses of the
+earlier columns are interpolated from the previous rotation's end pose (in the first rotation after
+pressing play they use the last frame's start pose). With Motion BVH on (below), the pose also moves
+within each render frame the way the lidar rays did.
+
 ## Motion BVH (optional)
 
 Motion BVH lets the lidar rays see objects at the position they have when each ray fires, so things
