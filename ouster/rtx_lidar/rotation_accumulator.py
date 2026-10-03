@@ -66,7 +66,7 @@ def create_rotation_accumulator(prim, width, height, max_returns):
 # --- Sensor poses -----------------------------------------------------------------------------------
 # Every GMO frame reports the sensor's world pose at the start and end of the render frame
 # (frameStart/frameEnd: timestampNs, posM in metres, orientation as a unit quaternion (x, y, z, w)),
-# on the same clock as the element fire times gmo.timestampNs + timeOffSetNs. Measured headless on
+# on the same clock as the element fire times gmo.timestampNs + timeOffsetNs. Measured headless on
 # 5.1 and 6.0 by driving the OS0 along a known path: both poses equal, to 0.06 um and 0.0000 deg, the
 # world pose of the OmniLidar `sensor` prim set for a specific update -- they are the simulation's own
 # record of where the rays were cast from. Without Motion BVH start == end (the sensor steps once per
@@ -178,11 +178,6 @@ class RotationAccumulator:
         self.pose_exact_fraction = float(pose_exact_fraction)
 
     @staticmethod
-    def _fire_times(gmo):
-        """Fire time of every element on the frame-pose clock (ns)."""
-        return int(gmo.timestampNs) + np.asarray(gmo.timeOffSetNs).astype(np.int64)
-
-    @staticmethod
     def _mask_invalid(distance, intensity, flags):
         """Zero range and intensity for returns the model flags invalid (dropped/no hit)."""
         valid = ((flags & _FLAG_VALID) != 0) & np.isfinite(distance) & (distance > 0)
@@ -194,7 +189,7 @@ class SensorRotationAccumulator(RotationAccumulator):
     """Isaac Sim 6.0+: the sensor model accumulates each rotation (accumulateOutputs=True).
 
     Measured headless on 6.0 (Lidar_Reflective_Room-minimal.usd, OS0 1024x10, 2 returns): one fresh
-    GMO per 100 ms of sim time, each exactly one rotation -- ticks 0..W-1, timeOffSetNs rising
+    GMO per 100 ms of sim time, each exactly one rotation -- ticks 0..W-1, timeOffsetNs rising
     monotonically from ~1 us to 99.9 ms, including the first rotation after play -- repeated by the
     annotator for ~6 node reads. A superseded frame therefore no longer costs columns: the
     batch path lost 18-49 frames per 600 updates in the same scene, this path none.
@@ -228,14 +223,11 @@ class SensorRotationAccumulator(RotationAccumulator):
         positions, quaternions = np.empty((self.width, 3)), np.empty((self.width, 4))
         positions[in_last_frame], quaternions[in_last_frame] = frame.at(times[in_last_frame])
         earlier = ~in_last_frame
-        rotation_period = times.max() - times.min()
-        previous = self._previous_end
-        if previous is not None and times.min() - rotation_period / 2 <= previous[0] <= frame.t0:
-            positions[earlier], quaternions[earlier] = interpolate_pose(
-                times[earlier], previous[0], previous[1], previous[2], frame.t0, frame.p0, frame.q0)
-        else:  # first rotation after play/reset, or the previous rotation was not seen
-            positions[earlier], quaternions[earlier] = frame.p0, frame.q0
-        return pose_matrices(positions, quaternions), np.mean(in_last_frame)
+
+    @staticmethod
+    def _fire_times(gmo):
+        """Fire time of every element on the frame-pose clock (ns)."""
+        return int(gmo.timestampNs) + np.asarray(gmo.timeOffsetNs).astype(np.int64)
 
     def _add_frame(self, gmo):
         shape = (self.width, self.height, self.max_returns)
@@ -355,6 +347,11 @@ class BatchRotationAccumulator(RotationAccumulator):
             (t0, p0, q0), (t1, p1, q1) = keys[j - 1], keys[j]
             positions[chosen], quaternions[chosen] = interpolate_pose(times[chosen], t0, p0, q0, t1, p1, q1)
         return positions, quaternions
+
+    @staticmethod
+    def _fire_times(gmo):
+        """Fire time of every element on the frame-pose clock (ns)."""
+        return int(gmo.timestampNs) + np.asarray(gmo.timeOffSetNs).astype(np.int64)
 
     def _add_frame(self, gmo):
         emitters = np.asarray(gmo.emitterId)
