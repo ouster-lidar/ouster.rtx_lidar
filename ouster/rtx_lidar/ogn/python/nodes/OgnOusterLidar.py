@@ -9,10 +9,10 @@ import re
 import threading
 import time
 
-from ouster.sdk.core import (SensorInfo, LidarScan, LidarMode, HeaderType,
-                             OperatingMode, UDPProfileLidar, UDPProfileIMU, TimestampMode)
+from ouster.sdk.core import (SensorInfo, LidarFrame, LidarMode, HeaderType, PacketFormat,
+                             OperatingMode, UDPProfileLidar, UDPProfileIMU, TimestampMode,
+                             frame_to_packets)
 from ouster.sdk._bindings.client import PacketType
-from ouster.sdk.util.parsing import scan_to_packets
 
 from ouster.rtx_lidar.extension import HttpServer
 from ouster.rtx_lidar.osf_recording import OsfRecording
@@ -234,14 +234,13 @@ class OgnOusterLidar:
         sensor_info.sn = 1234567890
         sensor_info.config.azimuth_window = [0, 360000]
         sensor_info.config.columns_per_packet = 16
-        sensor_info.config.lidar_mode = LidarMode.from_string(
-            f"{columns_per_frame}x{scan_rate_hz}")
+        sensor_info.config.lidar_mode = LidarMode(columns_per_frame, scan_rate_hz)
         sensor_info.config.udp_port_lidar = udp_port_lidar
         sensor_info.config.udp_port_imu = udp_port_imu
         sensor_info.config.udp_port_zm = 0
         sensor_info.config.udp_dest = udp_dest
         sensor_info.config.udp_dest_zm = ""
-        sensor_info.config.operating_mode = OperatingMode.OPERATING_NORMAL
+        sensor_info.config.operating_mode = OperatingMode.NORMAL
         sensor_info.config.udp_profile_lidar = UDPProfileLidar.RNG19_RFL8_SIG16_NIR16
         sensor_info.config.udp_profile_imu = UDPProfileIMU.LEGACY
         sensor_info.config.timestamp_mode = TimestampMode.TIME_FROM_INTERNAL_OSC
@@ -264,12 +263,12 @@ class OgnOusterLidar:
         sensor_info.lidar_to_sensor_transform = np.eye(4, dtype=np.float64)
         # sensor_to_body: the sensor's world pose (world_from_sensor, metres -- XYZLut(use_extrinsics)
         # adds its translation in metres), so clients place points in the simulation world frame.
-        # SensorInfo() defaults EVERY transform to all zeros (SDK 0.16.1); the HTTP API strips this
+        # SensorInfo() defaults EVERY transform to all zeros (SDK 1.0); the HTTP API strips this
         # field (it sits under "ouster-sdk"), but OSF stores it, and a zero matrix made
         # `ouster-cli ... viz` fail with "Singular matrix" at inv(body_to_world @ sensor_to_body).
         # This USD value is provisional: compute() replaces it with the simulation's own pose of
         # the first rotation after (re)init and of each recording's first scan.
-        sensor_info.extrinsic = OgnOusterLidar._prim_world_pose(prim)
+        sensor_info.sensor_to_body = OgnOusterLidar._prim_world_pose(prim)
         sensor_info.lidar_origin_to_beam_origin_mm = 0.0
         sensor_info.format.column_window = [0, columns_per_frame - 1]
         sensor_info.format.columns_per_frame = columns_per_frame
@@ -345,7 +344,7 @@ class OgnOusterLidar:
         directly at runtime; a value captured once at thread spawn would go
         stale the moment an external client reconfigures the destination.
         """
-        state.scan = LidarScan(state.sensor_info)
+        state.scan = LidarFrame(state.sensor_info)
         state.frame_id = 0
         state.pkt_count = 0
         if state.accumulator is not None:
@@ -576,7 +575,7 @@ class OgnOusterLidar:
         # the first scan of every OSF session -- the GMO frame pose, i.e. where the simulation cast
         # the rays from. It is fixed for the rest of the session so all its scans share one frame.
         if state.extrinsic_pending or state.recording.will_open(db.inputs.osfPath):
-            state.sensor_info.extrinsic = accumulator.poses[0].copy()
+            state.sensor_info.sensor_to_body = accumulator.poses[0].copy()
             state.extrinsic_pending = False
         # Column poses never reach UDP clients (Ouster packets have no pose field); they matter for
         # the OSF recording and for in-process consumers of state.scan. Ouster clients place a point
@@ -585,12 +584,13 @@ class OgnOusterLidar:
         # is rigidly attached to the sensor and coincides with the world frame at that instant.
         # Without writePose the pose is identity and points sit at the extrinsic, i.e. they are right
         # in world coordinates for a static sensor.
-        state.scan.pose[:] = (accumulator.poses @ np.linalg.inv(state.sensor_info.extrinsic)
+        state.scan.body_to_world[:] = (accumulator.poses @ np.linalg.inv(state.sensor_info.sensor_to_body)
                               if db.inputs.writePose else np.eye(4))
         packet_count = len(state.scan.packet_timestamp)
         state.scan.packet_timestamp[:] = timestamps[np.arange(packet_count) * 16]
 
-        packets = scan_to_packets(state.scan, state.sensor_info)
+        packets = frame_to_packets(state.scan, PacketFormat(state.sensor_info),
+                                   state.sensor_info.init_id, int(state.sensor_info.sn))
         if state.packet_queue is not None:
             for packet in packets:
                 if packet.type in (PacketType.Lidar, PacketType.Imu):

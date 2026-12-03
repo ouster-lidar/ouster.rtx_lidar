@@ -223,6 +223,18 @@ class SensorRotationAccumulator(RotationAccumulator):
         positions, quaternions = np.empty((self.width, 3)), np.empty((self.width, 4))
         positions[in_last_frame], quaternions[in_last_frame] = frame.at(times[in_last_frame])
         earlier = ~in_last_frame
+        rotation_period = times.max() - times.min()
+        previous = self._previous_end
+        if previous is not None and times.min() - rotation_period / 2 <= previous[0] <= frame.t0:
+            positions[earlier], quaternions[earlier] = interpolate_pose(
+                times[earlier], previous[0], previous[1], previous[2], frame.t0, frame.p0, frame.q0)
+        else:  # first rotation after play/reset, or the previous rotation was not seen
+            positions[earlier], quaternions[earlier] = frame.p0, frame.q0
+        return pose_matrices(positions, quaternions), np.mean(in_last_frame)
+
+    @staticmethod
+    def _offsets(gmo):
+        return np.asarray(gmo.timeOffsetNs).astype(np.int64)
 
     @staticmethod
     def _fire_times(gmo):
@@ -236,10 +248,23 @@ class SensorRotationAccumulator(RotationAccumulator):
                              f"of {shape[0]}x{shape[1]}x{shape[2]} (ticks x emitters x returns)")
         emitters = np.asarray(gmo.emitterId).reshape(shape)
         ticks = (np.asarray(gmo.tickId) % self.width).reshape(shape)
-        if not np.array_equal(emitters[:, :, 0], np.broadcast_to(np.arange(self.height), shape[:2])):
+        offsets = self._offsets(gmo).reshape(shape)
+        # A column the sensor never fired is all zeros in the buffer (emitterId, tickId, time offset,
+        # flags). Measured in the GUI on 6.0 at 33 ms sim steps (24 Hz timeline, 10 Hz sensor): the
+        # model splits a rotation into 3 render frames of 341 ticks (0..340, 341..681, 683..1023), so
+        # tick 682 is never fired and the buffer holds 1023 distinct ticks; the 60 Hz split into 6
+        # frames covers every tick. Such a column is a missing return (range 0) at an interpolated
+        # fire time (coverage stays 1.0: nothing was lost in transit); only a handful may be missing, anything else is a layout we do not understand.
+        fired = (emitters.max(axis=(1, 2)) > 0) | (offsets.max(axis=(1, 2)) > 0)
+        missing = int(self.width - np.count_nonzero(fired))
+        if missing > max(1, self.width // 64):
+            raise ValueError(f"Accumulated GMO has {missing} of {self.width} columns never fired")
+        if not np.array_equal(emitters[fired][:, :, 0],
+                              np.broadcast_to(np.arange(self.height), (self.width - missing, self.height))):
             raise ValueError("Accumulated GMO is not in (tick, emitter, return) order")
         mislabelled = ticks != np.arange(self.width)[:, None, None]
         mislabelled[:, 0, 0] = False  # known 6.0 mislabel, see class docstring
+        mislabelled[~fired] = False
         if np.any(mislabelled):
             raise ValueError("Accumulated GMO tick labels do not match their buffer positions")
         distance = np.asarray(gmo.z).reshape(shape)[:, :, 0]
@@ -249,10 +274,13 @@ class SensorRotationAccumulator(RotationAccumulator):
         # Fire time per column: its earliest emitter (the known mislabelled element carries a later
         # tick's time, so the minimum is unaffected by it).
         times = self._fire_times(gmo).reshape(shape).min(axis=(1, 2))
+        if missing:
+            columns = np.arange(self.width)
+            times[~fired] = np.interp(columns[~fired], columns[fired], times[fired]).astype(times.dtype)
         frame = FramePose(gmo)
         poses, exact = self._column_poses(times, frame)
         self._previous_end = (frame.t1, frame.p1, frame.q1)
-        self._publish(range_m.T.copy(), intensity.T.copy(), 1.0, poses, exact)
+        self._publish(range_m.T.copy(), intensity.T.copy(), 1.0, poses, exact)  # coverage 1: nothing was lost
         return True
 
 
