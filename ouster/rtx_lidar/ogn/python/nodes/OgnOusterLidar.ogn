@@ -137,6 +137,22 @@
                 "metadata": {
                     "uiName": "HTTP Server Error"
                 }
+            },
+            "dataPtr": {
+                "type": "uint64",
+                "description": "Host pointer to the last published rotation as float32 xyz points (valid returns only) in world coordinates, stage units, each placed by its column's own sensor pose. Connect to Isaac Debug Draw Point Cloud (inputs:dataPtr, with Do Transform off). Only computed while this output is connected; 0 when no rotation has been published.",
+                "default": 0,
+                "metadata": {
+                    "uiName": "Point Cloud Data Ptr"
+                }
+            },
+            "bufferSize": {
+                "type": "uint64",
+                "description": "Size in bytes of the point buffer at Point Cloud Data Ptr (12 bytes per point).",
+                "default": 0,
+                "metadata": {
+                    "uiName": "Point Cloud Buffer Size"
+                }
             }
         }
     }

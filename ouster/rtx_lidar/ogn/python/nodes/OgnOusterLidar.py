@@ -11,7 +11,7 @@ import time
 
 from ouster.sdk.core import (SensorInfo, LidarFrame, LidarMode, HeaderType, PacketFormat,
                              OperatingMode, UDPProfileLidar, UDPProfileIMU, TimestampMode,
-                             frame_to_packets)
+                             XYZLut, frame_to_packets)
 from ouster.sdk._bindings.client import PacketType
 
 from ouster.rtx_lidar.extension import HttpServer
@@ -45,6 +45,13 @@ class OgnOusterLidarInternalState:
         self.recording = OsfRecording()
         self.extrinsic_pending = True  # take sensor_info.extrinsic from the next published rotation
         self.max_returns = 1
+        # Point cloud for outputs:dataPtr (Isaac Debug Draw Point Cloud). DebugDrawPointCloud
+        # dereferences the raw pointer, so this array is only ever replaced in the compute() that
+        # publishes the new pointer and is never freed on teardown/reinit while the output may
+        # still point at it.
+        self.debug_points = None
+        self.xyz_lut = None
+        self.meters_per_unit = 1.0
         # Track last config to detect changes
         self._last_sensor_path = None
         self._last_sensor_variant = None
@@ -289,8 +296,9 @@ class OgnOusterLidar:
     def _setup_pipeline(state, sensor_path):
         """Read spherical GMO before ScanBuffer discards invalid rays and firing IDs."""
         import omni.usd
-        from pxr import Sdf
+        from pxr import Sdf, UsdGeom
         prim = omni.usd.get_context().get_stage().GetPrimAtPath(f"{sensor_path}/sensor")
+        state.meters_per_unit = UsdGeom.GetStageMetersPerUnit(prim.GetStage())
         for name, value in (("elementsCoordsType", "SPHERICAL"),
                             ("outputFrameOfReference", "SENSOR"),
                             ("outputMotionCompensationState", "NONCOMPENSATED")):
@@ -345,6 +353,9 @@ class OgnOusterLidar:
         stale the moment an external client reconfigures the destination.
         """
         state.scan = LidarFrame(state.sensor_info)
+        # Sensor-frame xyz (metres) of the staggered RANGE image; extrinsics are applied per column
+        # from the accumulator's poses instead (see _update_point_cloud).
+        state.xyz_lut = XYZLut(state.sensor_info, use_extrinsics=False)
         state.frame_id = 0
         state.pkt_count = 0
         if state.accumulator is not None:
@@ -600,10 +611,30 @@ class OgnOusterLidar:
                         packet.host_timestamp,
                     ))
         state.recording.record(db.inputs.osfPath, state.sensor_info, state.scan, db.log_error)
+        OgnOusterLidar._update_point_cloud(state, db, accumulator.poses)
 
         db.outputs.frameId = state.frame_id
         db.outputs.execOut = og.ExecutionAttributeState.ENABLED
         return True
+
+    @staticmethod
+    def _update_point_cloud(state, db, poses):
+        """Publish the rotation as world-frame points on outputs:dataPtr/bufferSize.
+
+        Every column is placed by its own pose (world_from_sensor, metres, the same poses the OSF
+        records), so a moving sensor draws without the up-to-100 ms smear a single per-rotation
+        transform would give -- hence Debug Draw's Do Transform must be off. Skipped (zero cost)
+        while dataPtr has no downstream connection.
+        """
+        if db.node.get_attribute("outputs:dataPtr").get_downstream_connection_count() == 0:
+            return
+        range_mm = state.scan.field("RANGE")
+        xyz = state.xyz_lut(range_mm)  # (H, W, 3) sensor frame, metres
+        world = np.einsum("wij,hwj->hwi", poses[:, :3, :3], xyz) + poses[None, :, :3, 3]
+        points = np.ascontiguousarray(world[range_mm > 0] / state.meters_per_unit, dtype=np.float32)
+        state.debug_points = points  # keeps the buffer alive until the next published rotation
+        db.outputs.dataPtr = points.ctypes.data if len(points) else 0
+        db.outputs.bufferSize = points.nbytes
 
     @staticmethod
     def release(node):

@@ -44,6 +44,8 @@ class OgnOusterLidarDatabase(og.Database):
             outputs.lastClientAddr
             outputs.packetsSent
             outputs.httpServerError
+            outputs.dataPtr
+            outputs.bufferSize
     """
 
     GENERATOR_VERSION = (1, 79, 2)
@@ -69,6 +71,8 @@ class OgnOusterLidarDatabase(og.Database):
         ('outputs:lastClientAddr', 'string', 0, 'Last HTTP Client', 'Remote IP of the last client that hit the sensor config/metadata API (should be the Detect edge processor IP once discovered)', {ogn.MetadataKeys.DEFAULT: '""'}, True, "", False, ''),
         ('outputs:packetsSent', 'int64', 0, 'Packets Sent', 'Cumulative UDP packets (lidar+IMU) sent since streaming started', {ogn.MetadataKeys.DEFAULT: '0'}, True, 0, False, ''),
         ('outputs:httpServerError', 'string', 0, 'HTTP Server Error', 'Last HTTP server startup error, if any. Empty means no error.', {ogn.MetadataKeys.DEFAULT: '""'}, True, "", False, ''),
+        ('outputs:dataPtr', 'uint64', 0, 'Point Cloud Data Ptr', 'Host pointer to the last published rotation as float32 xyz points (valid returns only) in world coordinates, stage units, each placed by its column\'s own sensor pose. Connect to Isaac Debug Draw Point Cloud (inputs:dataPtr, with Do Transform off). Only computed while this output is connected; 0 when no rotation has been published.', {ogn.MetadataKeys.DEFAULT: '0'}, True, 0, False, ''),
+        ('outputs:bufferSize', 'uint64', 0, 'Point Cloud Buffer Size', 'Size in bytes of the point buffer at Point Cloud Data Ptr (12 bytes per point).', {ogn.MetadataKeys.DEFAULT: '0'}, True, 0, False, ''),
     ])
 
     @classmethod
@@ -225,7 +229,7 @@ class OgnOusterLidarDatabase(og.Database):
     class ValuesForOutputs(og.DynamicAttributeAccess):
         LOCAL_PROPERTY_NAMES = {
             "execOut", "frameId", "httpBoundAddr", "lastClientAddr",
-            "packetsSent", "httpServerError", "_batchedWriteValues"
+            "packetsSent", "httpServerError", "dataPtr", "bufferSize", "_batchedWriteValues"
         }
 
         def __init__(self, node: og.Node, attributes, dynamic_attributes: og.DynamicAttributeInterface):
@@ -310,6 +314,32 @@ class OgnOusterLidarDatabase(og.Database):
         @httpServerError.setter
         def httpServerError(self, value):
             self._batchedWriteValues[self._attributes.httpServerError] = value
+
+        @property
+        def dataPtr(self):
+            value = self._batchedWriteValues.get(self._attributes.dataPtr)
+            if value:
+                return value
+            else:
+                data_view = og.AttributeValueHelper(self._attributes.dataPtr)
+                return data_view.get()
+
+        @dataPtr.setter
+        def dataPtr(self, value):
+            self._batchedWriteValues[self._attributes.dataPtr] = value
+
+        @property
+        def bufferSize(self):
+            value = self._batchedWriteValues.get(self._attributes.bufferSize)
+            if value:
+                return value
+            else:
+                data_view = og.AttributeValueHelper(self._attributes.bufferSize)
+                return data_view.get()
+
+        @bufferSize.setter
+        def bufferSize(self, value):
+            self._batchedWriteValues[self._attributes.bufferSize] = value
 
         def __getattr__(self, item: str):
             if item in self.LOCAL_PROPERTY_NAMES:
