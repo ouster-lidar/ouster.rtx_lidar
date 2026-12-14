@@ -1,9 +1,9 @@
 {
     "OgnOusterLidar": {
-        "version": 2,
+        "version": 1,
         "description": "Ouster RTX Lidar streaming node. Reads the RTX lidar sensor output, converts it to Ouster SDK format, and streams UDP packets to an Ouster client.",
         "language": "Python",
-        "categories": ["isaacSensor"],
+        "categories": {"isaacSensor": "Isaac Sim sensor nodes"},
         "metadata": {
             "uiName": "Ouster RTX Lidar"
         },
@@ -75,6 +75,22 @@
                 "metadata": {
                     "uiName": "Enabled"
                 }
+            },
+            "writePose": {
+                "type": "bool",
+                "description": "Fill each LidarScan column's pose (world_from_sensor, metres) from the simulation's own record of the sensor pose when that column was fired. Ouster UDP packets cannot carry poses; they reach clients through the OSF recording (OSF Recording Path).",
+                "default": false,
+                "metadata": {
+                    "uiName": "Write Pose"
+                }
+            },
+            "osfPath": {
+                "type": "string",
+                "description": "If set, every published LidarScan (with poses when Write Pose is on) is recorded to this .osf file, one file per Play..Stop session: the first session writes this path (overwriting it), later ones <name>-2.osf, <name>-3.osf, ... A file is finalized, and only then readable, when the timeline stops, the path changes, streaming stops, the node is released or the app quits.",
+                "default": "",
+                "metadata": {
+                    "uiName": "OSF Recording Path"
+                }
             }
         },
         "outputs": {
@@ -120,6 +136,22 @@
                 "default": "",
                 "metadata": {
                     "uiName": "HTTP Server Error"
+                }
+            },
+            "dataPtr": {
+                "type": "uint64",
+                "description": "Host pointer to the last published rotation as float32 xyz points (valid returns only) in world coordinates, stage units, each placed by its column's own sensor pose. Connect to Isaac Debug Draw Point Cloud (inputs:dataPtr, with Do Transform off). Only computed while this output is connected; 0 when no rotation has been published.",
+                "default": 0,
+                "metadata": {
+                    "uiName": "Point Cloud Data Ptr"
+                }
+            },
+            "bufferSize": {
+                "type": "uint64",
+                "description": "Size in bytes of the point buffer at Point Cloud Data Ptr (12 bytes per point).",
+                "default": 0,
+                "metadata": {
+                    "uiName": "Point Cloud Buffer Size"
                 }
             }
         }

@@ -8,7 +8,7 @@ import click
 from datetime import datetime, timezone
 from ouster.sdk.core import (SensorInfo, SensorConfig, DataFormat, LidarMode, HeaderType,
                              OperatingMode, UDPProfileLidar, UDPProfileIMU, TimestampMode)
-from ouster.sdk.zone_monitor import ZoneSetOutputFilter
+from ouster.sdk.core import ZoneSetOutputFilter
 from ouster.sdk._bindings.client import PacketType
 from zeroconf import ServiceInfo, Zeroconf
 from flask import Flask, request, jsonify, render_template
@@ -18,11 +18,14 @@ from flask import Flask, request, jsonify, render_template
 SENSOR_IDX = 0
 
 
+def lidar_mode_name(mode):
+    """``"1024x10"``-style name of a ``LidarMode`` (SDK 1.0 has no ``LidarMode.name``)."""
+    return f"{mode.columns}x{mode.fps}"
+
+
 def ts_format(ts):
     return datetime.fromtimestamp(ts * 1e-9, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f %Z')
 
-
-app = Flask(__name__)
 
 class PacketSourcePacer():
 
@@ -169,6 +172,17 @@ class HttpServer():
         self._autostart = autostart
         self.last_client_addr = ""
         self.bind_error = ""
+        # One Flask app per HttpServer. The routes below are closures over
+        # `self`, so they cannot be shared: registering them on a module-level
+        # app worked only for the first HttpServer in the Kit process. Any
+        # later instance (node reinit, release + re-create, fswatcher hot
+        # reload of the node module, which does not reload this module) raised
+        # AssertionError "setup method 'route' can no longer be called" once
+        # the first app had served a request, or "View function mapping is
+        # overwriting an existing endpoint function" if it had not.
+        # Keep __name__ so template/static lookup is unchanged.
+        app = Flask(__name__)
+        self._app = app
 
         def _sensor_info_as_json(sensor_info):
             sensor_info_json = json.loads(sensor_info.to_json_string())
@@ -378,7 +392,7 @@ class HttpServer():
             }
 
             configuration = {
-                'Lidar Mode': self._sensor.sensor_info.config.lidar_mode.name,
+                'Lidar Mode': lidar_mode_name(self._sensor.sensor_info.config.lidar_mode),
                 'Signal Multiplier': self._sensor.sensor_info.config.signal_multiplier,
                 'Active Azimuth Window': self._sensor.sensor_info.config.azimuth_window,
                 'UDP Profile Lidar': self._sensor.sensor_info.config.udp_profile_lidar
@@ -449,8 +463,8 @@ class HttpServer():
                         'name': 'lidar_mode',
                         'immutable': True,
                         'label': 'Lidar Mode',
-                        'active': config.lidar_mode.name,
-                        'staged': config.lidar_mode.name,
+                        'active': lidar_mode_name(config.lidar_mode),
+                        'staged': lidar_mode_name(config.lidar_mode),
                         'type': 'dropdown',
                         'options': ['512x10', '512x20', '1024x10', '1024x20', '2048x10']
                     },
@@ -644,7 +658,7 @@ class HttpServer():
 
         try:
             from waitress import create_server
-            self._waitress_server = create_server(app, host=self._http_addr, port=self._http_port)
+            self._waitress_server = create_server(self._app, host=self._http_addr, port=self._http_port)
         except PermissionError as e:
             self.bind_error = f"PermissionError: {e}"
             click.secho("Permission error!", fg='red')
@@ -781,7 +795,7 @@ class ScanSourceUdpReplay():
             udp_port_imu = self._sensor_info.config.udp_port_imu
             udp_port_zm = self._sensor_info.config.udp_port_zm
 
-            if operating_mode == OperatingMode.OPERATING_NORMAL:
+            if operating_mode == OperatingMode.NORMAL:
                 if packet.type == PacketType.Lidar:
                     sock_lidar.sendto(
                         packet.buf, (udp_dest, udp_port_lidar))
